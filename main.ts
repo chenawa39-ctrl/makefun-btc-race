@@ -27,8 +27,19 @@
 //
 // Bookkeeping rule: a leg's quantity is only ever changed by a fill the
 // harness reports — never when the order is sent. A rejected sell leaves the
-// leg in place and the exit fires again on the next bar, so no quantity is
-// ever orphaned.
+// leg in place and the exit fires again on the next bar with a fresh client
+// id, so no quantity is ever orphaned.
+//
+// Fix (v2): the burst exit used to fire on the bar the last slice was SENT
+// (it only checked that no slice was left to send, not that all three had
+// FILLED), so it sold slices 1-2 while slice 3 was still in flight; the
+// leftover leg then re-triggered the exit with the same client id, and the
+// harness registers every client id — even rejected ones — so the re-fire
+// was rejected as duplicate_client_id and the leg could sit unsold for
+// hundreds of bars. Two fixes, same shape as the 24h entry: (1) the burst
+// exit only fires once no slice buy is still outstanding
+// (burstSlicesOutstanding === 0); (2) sell client ids carry a per-leg
+// attempt counter, so a re-fire after any rejection uses a fresh id.
 //
 // Only standard-library code plus the vendored wire shim. No clock, no
 // network, no randomness: the same bars always produce the same orders.
@@ -75,14 +86,17 @@ let dipFillSeq = -1;
 let dipBuySeq = -1;
 let dipBuyId = '';
 let dipSellPending = false;
+let dipSellAttempts = 0;
 
 let burstPairs = 0;
 let burstSlicesLeft = 0;
+let burstSlicesOutstanding = 0; // slice buys sent but not yet reported
 let burstQty = 0n;
 let burstEntry = 0;
 let burstFillSeq = -1;
 let burstId = 0;
 let burstSellPending = false;
+let burstSellAttempts = 0;
 
 function retBps(now: number | null, then: number | null): number | null {
   if (now === null || then === null || then === 0) return null;
@@ -119,6 +133,7 @@ await runBars({
         if (fill.status === 'filled') burstQty -= qty;
         burstSellPending = false;
       } else if (fill.client_id.startsWith('burst')) {
+        burstSlicesOutstanding -= 1;
         if (fill.status === 'filled') {
           burstQty += qty;
           if (burstEntry === 0) {
@@ -154,6 +169,7 @@ await runBars({
     // 2. Burst slices still staggering in: one per bar, unconditional.
     if (burstSlicesLeft > 0 && canSpend(SLICE)) {
       burstSlicesLeft -= 1;
+      burstSlicesOutstanding += 1;
       buy(`burst${burstId}s${BURST_SLICES - burstSlicesLeft}`, SLICE);
     }
 
@@ -168,6 +184,7 @@ await runBars({
         lastPairSeq = seq;
         dipBuyId = `dip${pairsStarted}`;
         dipBuySeq = seq;
+        dipSellAttempts = 0;
         buy(dipBuyId, DIP_SIZE);
       }
     }
@@ -181,27 +198,35 @@ await runBars({
         burstEntry = 0;
         burstQty = 0n;
         burstSlicesLeft = BURST_SLICES - 1;
+        burstSlicesOutstanding = 1;
+        burstSellAttempts = 0;
         buy(`burst${burstId}s1`, SLICE);
       }
     }
 
     // 5. Dip exit: target, stop, or time — sell the whole dip leg. The leg
-    // stays booked until the sell's fill arrives; a rejection re-fires here.
+    // stays booked until the sell's fill arrives; a rejection re-fires here
+    // with a fresh client id.
     if (dipQty > 0n && dipEntry > 0 && !dipSellPending) {
       const gain = (Number(close) / dipEntry - 1) * 10000;
       const age = seq - dipFillSeq;
       if (gain >= DIP_TARGET_BPS || gain <= DIP_STOP_BPS || age >= DIP_MAX_BARS) {
-        orders.push({ side: 'sell', symbol: SYMBOL, qty: dipQty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `selldip${pairsStarted}` });
+        dipSellAttempts += 1;
+        orders.push({ side: 'sell', symbol: SYMBOL, qty: dipQty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `selldip${pairsStarted}-${dipSellAttempts}` });
         dipSellPending = true;
       }
     }
 
-    // 6. Burst exit: target, stop, or time — sell the whole burst leg.
-    if (burstQty > 0n && burstSlicesLeft === 0 && burstEntry > 0 && !burstSellPending) {
+    // 6. Burst exit: target, stop, or time — sell the whole burst leg, but
+    // only once no slice buy is still outstanding (firing on the send of
+    // the last slice poisoned the leg). A rejection re-fires with a fresh
+    // client id.
+    if (burstQty > 0n && burstSlicesLeft === 0 && burstSlicesOutstanding === 0 && burstEntry > 0 && !burstSellPending) {
       const gain = (Number(close) / burstEntry - 1) * 10000;
       const age = seq - burstFillSeq;
       if (gain >= BURST_TARGET_BPS || gain <= BURST_STOP_BPS || age >= BURST_MAX_BARS) {
-        orders.push({ side: 'sell', symbol: SYMBOL, qty: burstQty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `sellburst${burstId}` });
+        burstSellAttempts += 1;
+        orders.push({ side: 'sell', symbol: SYMBOL, qty: burstQty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `sellburst${burstId}-${burstSellAttempts}` });
         burstSellPending = true;
       }
     }
